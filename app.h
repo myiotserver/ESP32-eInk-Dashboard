@@ -10,6 +10,9 @@
 #define CFG_MQTT_PASS_MAX      65u
 #define CFG_MQTT_SN_MAX        65u
 #define CFG_MQTT_IP_MAX        64u   // IPv4 literal or short hostname
+#define CFG_SETUP_MQTT_HOST_MAX 64u
+#define CFG_SETUP_MQTT_USER_MAX 65u
+#define CFG_SETUP_MQTT_PASS_MAX 65u
 #define CFG_ZIGBEE_STR_MAX     33u
 #define CFG_CAL_TITLE_MAX     128u
 #define CFG_TIMEZONE_MAX       65u
@@ -28,6 +31,10 @@ extern char mqtt_pass[CFG_MQTT_PASS_MAX];
 extern char mqtt_sn[CFG_MQTT_SN_MAX];
 extern char mqtt_ip[CFG_MQTT_IP_MAX];
 extern uint16_t mqtt_port;
+extern char setup_mqtt_host[CFG_SETUP_MQTT_HOST_MAX];
+extern uint16_t setup_mqtt_port;
+extern char setup_mqtt_user[CFG_SETUP_MQTT_USER_MAX];
+extern char setup_mqtt_pass[CFG_SETUP_MQTT_PASS_MAX];
 extern char device_timezone[CFG_TIMEZONE_MAX];
 extern char weather_location[CFG_WEATHER_LOC_MAX];
 extern char geoapify_key[CFG_GEOAPIFY_KEY_MAX];

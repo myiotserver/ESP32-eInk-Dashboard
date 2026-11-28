@@ -94,6 +94,7 @@ To change the settings later, hold the button for 4 seconds to reopen setup mode
 | **Bambu MQTT Port** | `8883` (the default; MQTT over TLS). |
 | **Bambu Printer Serial Number** | On the printer screen under Settings → Device, or in Bambu Studio. |
 | **Bambu LAN Access Code** | On the printer screen under Settings → WLAN / Network → Access Code. Leave empty to keep the saved code. |
+| **MQTT Setup Command** | Optional broker URL/host, port (`1883` by default), username, and password. Home Assistant MQTT Discovery automatically adds an **Open setup** button, an MQTT connection binary sensor, and a Wi-Fi signal sensor. The command topic is generated per device and shown read-only on the setup page. Publish retained payload `setup` there; the device clears it and opens the setup AP when it next wakes and connects. Enter a hostname/IP or `mqtt://hostname` and set the port separately. TLS (`mqtts://`) is not supported. |
 | **MakerWorld User ID** | The numeric ID of your MakerWorld account (see below). |
 | **PKGE API Key** | The API key of your PKGE Business account, for package tracking (see [Tracking your packages](#tracking-your-packages)). Leave empty to keep the saved key; enter `-` to remove it. |
 | **AeroDataBox API Key** | Optional: your RapidAPI key, for live flight status (see [Live flight status](#live-flight-status-optional)). Leave empty to keep the saved key; enter `-` to remove it. |
@@ -101,6 +102,15 @@ To change the settings later, hold the button for 4 seconds to reopen setup mode
 | **Zigbee** | Only in Zigbee builds, see [Zigbee](#zigbee-esp32-c6-only). |
 
 Settings are stored in the board's flash and survive firmware updates, unless you erase the flash when uploading.
+
+When MQTT Setup Command is enabled, the device connects to Wi-Fi on every scheduled wake (about once a minute) to check the broker, which increases power use. The MQTT connection sensor is online only during the broker connection; the device publishes offline before disconnecting and uses an MQTT Last Will for unexpected disconnects. The command topic uses plain MQTT; protect it with broker authentication and an ACL. The device account needs to subscribe to its command topic, publish to its command/state topics, and publish retained discovery configs under `homeassistant/`. For example, from a machine with Mosquitto clients installed:
+
+```shell
+mosquitto_pub -h <broker-host> -p 1883 -u <username> -P '<password>' \
+  -t '<topic-shown-on-setup-page>' -m setup -r
+```
+
+In Home Assistant, the discovered **Open setup** button publishes the retained `setup` command. The check runs at the next scheduled wake, not immediately while the device is asleep.
 
 ### Getting your Google Calendar link
 

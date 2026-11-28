@@ -1,24 +1,25 @@
 #include "app.h"
-#include <WiFi.h>
-#include "esp_wifi.h"
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
-#include <ArduinoJson.h>
-#include <time.h>
-#include "fetchAllInfo.h"
 #include "bambulab.h"
-#include "monthView.h"
 #include "directFetch.h"
+#include "fetchAllInfo.h"
 #include "immichFrame.h"
-#include <WebServer.h>
+#include "monthView.h"
+#include <ArduinoJson.h>
+#include <cstdarg>
+#include <cstring>
 #include <DNSServer.h>
 #include <esp_sntp.h>
-#include <sys/time.h>
-#include <Preferences.h>
-#include <cstring>
-#include <cstdarg>
-#include <new>
+#include <esp_wifi.h>
 #include <esp32-hal-rgb-led.h>
+#include <HTTPClient.h>
+#include <new>
+#include <Preferences.h>
+#include <PubSubClient.h>
+#include <sys/time.h>
+#include <time.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
 #if OFFLINE_SLIDESHOW_ENABLED
 #include <memory>
 #include <SPIFFS.h>
@@ -35,7 +36,16 @@ static void copyToCfg(char* dest, size_t cap, const String& s) {
 #include "dash_zigbee.h"
 #endif
 
-#define AP_SSID "Dashboard-Setup ESP32 E-Ink"
+#define AP_SSID_PREFIX "Setup ESP32 E-Ink-"
+static char apSsid[32];
+static void generateApSsid() {
+  static const char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  snprintf(apSsid, sizeof(apSsid), "%s", AP_SSID_PREFIX);
+  size_t prefixLen = strlen(AP_SSID_PREFIX);
+  for (size_t i = 0; i < 3; ++i)
+    apSsid[prefixLen + i] = chars[esp_random() % (sizeof(chars) - 1)];
+  apSsid[prefixLen + 3] = '\0';
+}
 #define AP_TIMEOUT_MS (5UL * 60UL * 1000UL)   // leave setup mode after 5 min without activity
 static unsigned long apLastActivity = 0;     // millis() of AP start / last setup page request
 
@@ -49,6 +59,14 @@ char mqtt_pass[CFG_MQTT_PASS_MAX];
 char mqtt_sn[CFG_MQTT_SN_MAX];
 char mqtt_ip[CFG_MQTT_IP_MAX];
 uint16_t mqtt_port;
+char setup_mqtt_host[CFG_SETUP_MQTT_HOST_MAX];
+uint16_t setup_mqtt_port = 1883;
+char setup_mqtt_user[CFG_SETUP_MQTT_USER_MAX];
+char setup_mqtt_pass[CFG_SETUP_MQTT_PASS_MAX];
+static WiFiClient setupMqttNetworkClient;
+static PubSubClient setupMqttClient(setupMqttNetworkClient);
+static bool setupMqttCommandReceived = false;
+static constexpr size_t SETUP_MQTT_TOPIC_MAX = 129;
 char device_timezone[CFG_TIMEZONE_MAX];
 char weather_location[CFG_WEATHER_LOC_MAX];
 char geoapify_key[CFG_GEOAPIFY_KEY_MAX];
@@ -367,6 +385,20 @@ static String htmlAttr(const char* s) {
   return out;
 }
 
+static void setupMqttDeviceId(char* out, size_t outSize) {
+  if (outSize == 0) return;
+  const uint64_t chipId = ESP.getEfuseMac();
+  snprintf(out, outSize, "%04X%08X",
+           static_cast<uint16_t>(chipId >> 32), static_cast<uint32_t>(chipId));
+}
+
+static void defaultSetupMqttTopic(char* out, size_t outSize) {
+  if (outSize == 0) return;
+  char deviceId[13];
+  setupMqttDeviceId(deviceId, sizeof(deviceId));
+  snprintf(out, outSize, "esp32-eink-dashboard/%s/command", deviceId);
+}
+
 /* --------------------------------------------------
    HTML PAGE (stored in flash to save RAM)
    -------------------------------------------------- */
@@ -519,6 +551,9 @@ let previousPinPreset = "%s";
     batteryValue,
     demoButtonValue
   );
+
+  char defaultCommandTopic[129];
+  defaultSetupMqttTopic(defaultCommandTopic, sizeof(defaultCommandTopic));
 
   String html = R"rawliteral(
 <!DOCTYPE html>
@@ -769,6 +804,41 @@ html += R"rawliteral(" placeholder="Serial number (printer Settings &rarr; Devic
     <label>Bambu LAN Access Code</label>
     <input name="mqtt_pass" placeholder="Leave empty to keep the saved code">
     <div class="note">Printer screen: Settings &rarr; WLAN / Network &rarr; Access Code. Leave the IP empty to hide the printer widget.</div>
+
+    <hr>
+    <h3>MQTT Setup Command (optional)</h3>
+    <label>MQTT Broker URL / Host</label>
+    <input name="setup_mqtt_host" value=")rawliteral";
+
+html += htmlAttr(setup_mqtt_host);
+
+html += R"rawliteral(" placeholder="mqtt://homeassistant.local">
+    <div class="note">Enter a hostname/IP or <code>mqtt://hostname</code>; set the port below. TLS URLs (<code>mqtts://</code>) are not supported.</div>
+
+    <label>MQTT Broker Port</label>
+    <input type="number" name="setup_mqtt_port" value=")rawliteral";
+
+html += String(setup_mqtt_port ? setup_mqtt_port : 1883);
+
+html += R"rawliteral(" placeholder="1883">
+
+    <label>MQTT Username (optional)</label>
+    <input name="setup_mqtt_user" value=")rawliteral";
+
+html += htmlAttr(setup_mqtt_user);
+
+html += R"rawliteral(" placeholder="Broker username">
+
+    <label>MQTT Password (optional)</label>
+    <input type="password" name="setup_mqtt_pass" placeholder="Leave empty to keep saved password, - to remove">
+
+    <label>Setup Command Topic (automatic)</label>
+    <input readonly value=")rawliteral";
+
+html += htmlAttr(defaultCommandTopic);
+
+html += R"rawliteral(">
+    <div class="note">Home Assistant MQTT Discovery adds a setup button, MQTT connection status, and Wi-Fi signal sensor. Publish retained payload <code>setup</code> to the automatic topic to open the setup AP at the next wake. Enabling this makes the device connect to Wi-Fi every wake and increases power use. Uses plain MQTT; grant this account access to its command/state topics and the Home Assistant discovery prefix.</div>
 
     <label>MakerWorld User ID</label>
     <input name="makerworld_uid" value=")rawliteral";
@@ -1270,6 +1340,33 @@ void handleSave() {
   copyToCfg(mqtt_ip, sizeof(mqtt_ip), server.arg("mqtt_ip"));
   mqtt_port = server.arg("mqtt_port").toInt();
   if (mqtt_port == 0) mqtt_port = 8883;
+  String setupMqttBroker = server.arg("setup_mqtt_host");
+  setupMqttBroker.trim();
+  if (setupMqttBroker.startsWith("mqtts://")) {
+    server.send(400, "text/plain", "MQTT over TLS (mqtts://) is not supported; use a plain MQTT broker.");
+    return;
+  }
+  if (setupMqttBroker.startsWith("mqtt://")) setupMqttBroker.remove(0, 7);
+  if (setupMqttBroker.indexOf('/') >= 0) {
+    server.send(400, "text/plain", "Enter only the MQTT broker hostname or mqtt://hostname, without a path.");
+    return;
+  }
+  copyToCfg(setup_mqtt_host, sizeof(setup_mqtt_host), setupMqttBroker);
+  String setupMqttPortValue = server.arg("setup_mqtt_port");
+  setupMqttPortValue.trim();
+  const long setupMqttPortNumber = setupMqttPortValue.toInt();
+  if (setupMqttPortValue.length() > 0 &&
+      (setupMqttPortNumber < 1 || setupMqttPortNumber > 65535)) {
+    server.send(400, "text/plain", "MQTT broker port must be between 1 and 65535.");
+    return;
+  }
+  setup_mqtt_port = setupMqttPortValue.length() > 0
+      ? static_cast<uint16_t>(setupMqttPortNumber) : 1883;
+  copyToCfg(setup_mqtt_user, sizeof(setup_mqtt_user), server.arg("setup_mqtt_user"));
+  String setupMqttPassword = server.arg("setup_mqtt_pass");
+  if (setupMqttPassword == "-") setup_mqtt_pass[0] = '\0';
+  else if (setupMqttPassword.length() > 0)
+    copyToCfg(setup_mqtt_pass, sizeof(setup_mqtt_pass), setupMqttPassword);
   activePinPreset = parsePinPreset(server.arg("pin_preset"));
   customPins.epdCs = readPinField("pin_epd_cs");
   customPins.epdDc = readPinField("pin_epd_dc");
@@ -1322,6 +1419,10 @@ void handleSave() {
   preferences.putString("mqtt_sn", mqtt_sn);
   preferences.putString("mqtt_ip", mqtt_ip);
   preferences.putUInt("mqtt_port", mqtt_port);
+  preferences.putString("setup_mqtt_host", setup_mqtt_host);
+  preferences.putUInt("setup_mqtt_port", setup_mqtt_port);
+  preferences.putString("setup_mqtt_user", setup_mqtt_user);
+  preferences.putString("setup_mqtt_pass", setup_mqtt_pass);
   preferences.putString("pin_preset", pinPresetValue(activePinPreset));
   saveCustomPinConfig(preferences, customPins);
 
@@ -1439,10 +1540,12 @@ void startAP() {
   setCpuFrequencyMhz(cpuFullMhz);
   apModeActive = true;
   apLastActivity = millis();
+  generateApSsid();
+  WiFi.mode(WIFI_AP);
 
-  Serial.println("Start AP");
+  Serial.printf("Start AP: %s\n", apSsid);
 
-  bool result = WiFi.softAP(AP_SSID);
+  bool result = WiFi.softAP(apSsid);
 
   if (result) {
     Serial.println("AP started OK");
@@ -1483,14 +1586,180 @@ void startAP() {
 
   display.firstPage();
   do {
+    char connectText[48];
+    snprintf(connectText, sizeof(connectText), "Connect to %s and go to", apSsid);
     drawSparseStringCentered(&epaperFont, 400, 175, "ESP32 AP Mode", GxEPD_BLACK);
-    drawSparseStringCentered(&epaperFont, 400, 275, "Connect to " AP_SSID " and go to", GxEPD_BLACK);
+    drawSparseStringCentered(&epaperFont, 400, 275, connectText, GxEPD_BLACK);
     drawSparseStringCentered(&epaperFont, 400, 325, "http://192.168.4.1", GxEPD_BLACK);
     drawSparseStringCentered(&epaperFont, 400, 375, "For the first configuration!", GxEPD_BLACK);
   } while (display.nextPage());
 
   DBG(F("Display configured"));
   display.hibernate();
+}
+
+static bool setupMqttConfigured() {
+  return setup_mqtt_host[0] != '\0' && setup_mqtt_port != 0;
+}
+
+static char activeSetupMqttTopic[SETUP_MQTT_TOPIC_MAX];
+static char setupMqttAvailabilityTopic[SETUP_MQTT_TOPIC_MAX];
+static char setupMqttSignalTopic[SETUP_MQTT_TOPIC_MAX];
+
+static void setupMqttCommandCallback(char* topic, byte* payload, unsigned int length) {
+  if (strcmp(topic, activeSetupMqttTopic) == 0 && length == 5 &&
+      memcmp(payload, "setup", 5) == 0) {
+    setupMqttCommandReceived = true;
+  }
+}
+
+static void addHomeAssistantDeviceInfo(JsonDocument& config, const char* deviceId) {
+  JsonObject device = config["device"].to<JsonObject>();
+  JsonArray identifiers = device["identifiers"].to<JsonArray>();
+  String identifier = "esp32-eink-dashboard_";
+  identifier += deviceId;
+  identifiers.add(identifier);
+  device["name"] = "ESP32 E-Ink Dashboard";
+  device["manufacturer"] = "ESP32-eInk-Dashboard";
+  device["model"] = "ESP32 e-Paper dashboard";
+  device["sw_version"] = FW_VERSION;
+}
+
+static bool publishHomeAssistantConfig(const char* component, const char* entity,
+                                       const char* deviceId, JsonDocument& config) {
+  char configTopic[96];
+  snprintf(configTopic, sizeof(configTopic), "homeassistant/%s/esp32_eink_%s_%s/config",
+           component, deviceId, entity);
+  String payload;
+  serializeJson(config, payload);
+  return setupMqttClient.publish(configTopic, payload.c_str(), true);
+}
+
+static void publishHomeAssistantDiscovery(const char* deviceId) {
+  bool published = true;
+
+  JsonDocument setupButton;
+  setupButton["name"] = "Open setup";
+  setupButton["unique_id"] = String("esp32_eink_") + deviceId + "_setup";
+  setupButton["command_topic"] = activeSetupMqttTopic;
+  setupButton["payload_press"] = "setup";
+  setupButton["retain"] = true;
+  setupButton["entity_category"] = "config";
+  setupButton["icon"] = "mdi:cog";
+  addHomeAssistantDeviceInfo(setupButton, deviceId);
+  if (!publishHomeAssistantConfig("button", "setup", deviceId, setupButton)) {
+    Serial.println("[Setup MQTT] Home Assistant setup-button discovery publish failed");
+    published = false;
+  }
+
+  JsonDocument connectionSensor;
+  connectionSensor["name"] = "MQTT connection";
+  connectionSensor["unique_id"] = String("esp32_eink_") + deviceId + "_mqtt_connection";
+  connectionSensor["state_topic"] = setupMqttAvailabilityTopic;
+  connectionSensor["payload_on"] = "online";
+  connectionSensor["payload_off"] = "offline";
+  connectionSensor["device_class"] = "connectivity";
+  addHomeAssistantDeviceInfo(connectionSensor, deviceId);
+  if (!publishHomeAssistantConfig("binary_sensor", "mqtt_connection", deviceId, connectionSensor)) {
+    Serial.println("[Setup MQTT] Home Assistant connection discovery publish failed");
+    published = false;
+  }
+
+  JsonDocument signalSensor;
+  signalSensor["name"] = "Wi-Fi signal";
+  signalSensor["unique_id"] = String("esp32_eink_") + deviceId + "_wifi_signal";
+  signalSensor["state_topic"] = setupMqttSignalTopic;
+  signalSensor["availability_topic"] = setupMqttAvailabilityTopic;
+  signalSensor["payload_available"] = "online";
+  signalSensor["payload_not_available"] = "offline";
+  signalSensor["unit_of_measurement"] = "dBm";
+  signalSensor["device_class"] = "signal_strength";
+  signalSensor["state_class"] = "measurement";
+  addHomeAssistantDeviceInfo(signalSensor, deviceId);
+  if (!publishHomeAssistantConfig("sensor", "wifi_signal", deviceId, signalSensor)) {
+    Serial.println("[Setup MQTT] Home Assistant signal discovery publish failed");
+    published = false;
+  }
+
+  if (published) Serial.println("[Setup MQTT] Home Assistant discovery published");
+}
+
+static bool checkSetupMqttCommand() {
+  if (!setupMqttConfigured()) return false;
+
+  defaultSetupMqttTopic(activeSetupMqttTopic, sizeof(activeSetupMqttTopic));
+
+  char deviceId[13];
+  setupMqttDeviceId(deviceId, sizeof(deviceId));
+  snprintf(setupMqttAvailabilityTopic, sizeof(setupMqttAvailabilityTopic),
+           "esp32-eink-dashboard/%s/availability", deviceId);
+  snprintf(setupMqttSignalTopic, sizeof(setupMqttSignalTopic),
+           "esp32-eink-dashboard/%s/rssi", deviceId);
+
+  char clientId[32];
+  snprintf(clientId, sizeof(clientId), "eink-%s", deviceId);
+
+  setupMqttClient.setServer(setup_mqtt_host, setup_mqtt_port);
+  setupMqttClient.setSocketTimeout(2);
+  setupMqttClient.setKeepAlive(5);
+  setupMqttClient.setCallback(setupMqttCommandCallback);
+  if (!setupMqttClient.setBufferSize(1024)) {
+    Serial.println("[Setup MQTT] Could not allocate MQTT packet buffer");
+    return false;
+  }
+  setupMqttCommandReceived = false;
+
+  bool connected = setup_mqtt_user[0]
+      ? setupMqttClient.connect(clientId, setup_mqtt_user, setup_mqtt_pass,
+                                 setupMqttAvailabilityTopic, 0, true, "offline")
+      : setupMqttClient.connect(clientId, setupMqttAvailabilityTopic, 0, true, "offline");
+  if (!connected) {
+    DBGF("[Setup MQTT] Connect failed, state=%d", setupMqttClient.state());
+    setupMqttNetworkClient.stop();
+    return false;
+  }
+
+  publishHomeAssistantDiscovery(deviceId);
+  if (!setupMqttClient.publish(setupMqttAvailabilityTopic, "online", true)) {
+    Serial.println("[Setup MQTT] Could not publish online status");
+  }
+  char wifiRssi[8];
+  snprintf(wifiRssi, sizeof(wifiRssi), "%d", WiFi.RSSI());
+  if (!setupMqttClient.publish(setupMqttSignalTopic, wifiRssi, true)) {
+    Serial.println("[Setup MQTT] Could not publish Wi-Fi signal");
+  }
+
+  if (!setupMqttClient.subscribe(activeSetupMqttTopic)) {
+    Serial.println("[Setup MQTT] Subscribe failed");
+    setupMqttClient.publish(setupMqttAvailabilityTopic, "offline", true);
+    setupMqttClient.disconnect();
+    setupMqttNetworkClient.stop();
+    return false;
+  }
+
+  const unsigned long listenStarted = millis();
+  while (!setupMqttCommandReceived && millis() - listenStarted < 750UL) {
+    setupMqttClient.loop();
+    delay(10);
+  }
+
+  bool commandReady = false;
+  if (setupMqttCommandReceived) {
+    const uint8_t emptyPayload = 0;
+    commandReady = setupMqttClient.publish(activeSetupMqttTopic, &emptyPayload, 0, true);
+    if (commandReady) {
+      Serial.println("[Setup MQTT] Retained setup command received and cleared");
+    } else {
+      Serial.println("[Setup MQTT] Could not clear retained setup command; will retry next wake");
+    }
+  }
+
+  if (!setupMqttClient.publish(setupMqttAvailabilityTopic, "offline", true)) {
+    Serial.println("[Setup MQTT] Could not publish offline status");
+  }
+  setupMqttClient.disconnect();
+  setupMqttNetworkClient.stop();
+  return commandReady;
 }
 
 
@@ -1851,6 +2120,9 @@ void setup() {
   memset(mqtt_pass, 0, sizeof(mqtt_pass));
   memset(mqtt_sn, 0, sizeof(mqtt_sn));
   memset(mqtt_ip, 0, sizeof(mqtt_ip));
+  memset(setup_mqtt_host, 0, sizeof(setup_mqtt_host));
+  memset(setup_mqtt_user, 0, sizeof(setup_mqtt_user));
+  memset(setup_mqtt_pass, 0, sizeof(setup_mqtt_pass));
   memset(device_timezone, 0, sizeof(device_timezone));
   preferences.getString("wifi_ssid", wifi_ssid, sizeof(wifi_ssid));
   preferences.getString("wifi_pass", wifi_pass, sizeof(wifi_pass));
@@ -1858,6 +2130,10 @@ void setup() {
   preferences.getString("mqtt_sn", mqtt_sn, sizeof(mqtt_sn));
   preferences.getString("mqtt_ip", mqtt_ip, sizeof(mqtt_ip));
   mqtt_port = preferences.getUInt("mqtt_port", 8883);
+  preferences.getString("setup_mqtt_host", setup_mqtt_host, sizeof(setup_mqtt_host));
+  setup_mqtt_port = preferences.getUInt("setup_mqtt_port", 1883);
+  preferences.getString("setup_mqtt_user", setup_mqtt_user, sizeof(setup_mqtt_user));
+  preferences.getString("setup_mqtt_pass", setup_mqtt_pass, sizeof(setup_mqtt_pass));
   preferences.getString("device_timezone", device_timezone, sizeof(device_timezone));
   memset(weather_location, 0, sizeof(weather_location));
   memset(stock_symbols, 0, sizeof(stock_symbols));
@@ -1956,6 +2232,12 @@ void setup() {
     if (startWiFiReliable(wifi_ssid, wifi_pass)) {
       wifiFailures = 0;
       setProblem(PROBLEM_WIFI, false);
+      if (checkSetupMqttCommand()) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        startAP();
+        return;
+      }
       initTime();
       const bool recentSync = lastNtpSync > 1700000000 && photoWakeTime >= lastNtpSync &&
                               photoWakeTime - lastNtpSync < NTP_RESYNC_S;
@@ -1981,12 +2263,27 @@ void setup() {
   }
 #elif OFFLINE_SLIDESHOW_ENABLED
   // Keep the even-numbered wakes available for the regular widget refresh schedule.
-  if (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER && (bootCount % 2 == 1) &&
-      !restoringDashboard && showOfflineSlide()) {
-    photoOnScreen = true;
-    ++bootCount;
-    sleepUntilNextScreen(true);
-    return;
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER && (bootCount % 2 == 1) && !restoringDashboard) {
+    if (setupMqttConfigured()) {
+      setCpuFrequencyMhz(cpuFullMhz);
+      if (startWiFiReliable(wifi_ssid, wifi_pass)) {
+        if (checkSetupMqttCommand()) {
+          WiFi.disconnect(true);
+          WiFi.mode(WIFI_OFF);
+          startAP();
+          return;
+        }
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+      }
+      setCpuFrequencyMhz(80);
+    }
+    if (showOfflineSlide()) {
+      photoOnScreen = true;
+      ++bootCount;
+      sleepUntilNextScreen(true);
+      return;
+    }
   }
 #endif
 #endif
@@ -2078,7 +2375,8 @@ void setup() {
     eventIf || stocksIf || openMeteoIf || trackingIf || bambuIf || fullRefresh || flightStatusDue
     || (calendarIf && hasIcsFeeds())
     || makerworldDue
-    || ntpDue;
+    || ntpDue
+    || setupMqttConfigured();
 
   // Wi-Fi failed recently: keep the previous content until the backoff ends (a button wake
   // always tries).
@@ -2100,6 +2398,12 @@ void setup() {
       DBG("WiFi connected.");
       wifiFailures = 0;
       setProblem(PROBLEM_WIFI, false);
+      if (checkSetupMqttCommand()) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+        startAP();
+        return;
+      }
       initTime();
 
       if (bambuIf)
