@@ -91,6 +91,7 @@ struct WeatherDay {
 struct WeatherData {
   WeatherDay day[MAXWEATHERDAYS];
   int count;
+  char locationName[128];
 };
 
 

@@ -53,8 +53,10 @@ struct PrinterStatus {
 };
 
 
-extern RTC_DATA_ATTR bool isPrinting;
-extern RTC_DATA_ATTR bool previousIsPrinting;
+// RTC_DATA_ATTR belongs only on the definition: the attribute carries a unique
+// section suffix (__COUNTER__), so repeating it on an extern clashes.
+extern bool isPrinting;
+extern bool previousIsPrinting;
 extern bool printViewOnScreen;
 extern bool bambuAuthRejected;  // last connect failed because the LAN access code was refused
 

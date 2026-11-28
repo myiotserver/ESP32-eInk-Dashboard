@@ -14,6 +14,7 @@
 #define CFG_CAL_TITLE_MAX     128u
 #define CFG_TIMEZONE_MAX       65u
 #define CFG_WEATHER_LOC_MAX    65u   // "City, CC" or "lat,lon"
+#define CFG_GEOAPIFY_KEY_MAX   65u
 #define CFG_STOCKS_MAX         81u   // comma separated symbols
 #define CFG_ICS_URL_MAX       257u   // iCal feed URL
 #define CFG_MW_UID_MAX         24u   // MakerWorld user id (digits)
@@ -29,6 +30,7 @@ extern char mqtt_ip[CFG_MQTT_IP_MAX];
 extern uint16_t mqtt_port;
 extern char device_timezone[CFG_TIMEZONE_MAX];
 extern char weather_location[CFG_WEATHER_LOC_MAX];
+extern char geoapify_key[CFG_GEOAPIFY_KEY_MAX];
 extern char stock_symbols[CFG_STOCKS_MAX];
 extern char makerworld_uid[CFG_MW_UID_MAX];
 extern char printer_name[CFG_PRINTER_NAME_MAX];

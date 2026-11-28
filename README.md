@@ -28,8 +28,8 @@ The ESP32 fetches every widget's data itself, directly from each service:
 | Upcoming events (next 24 h), flights highlighted | up to 3 iCal feeds, merged | iCal URL | every hour (flight countdown: every 10 min) |
 | Weather (4 days) | [Open-Meteo](https://open-meteo.com/) | city or coordinates | every 6 hours |
 | Stocks (up to 5) | Yahoo Finance | ticker symbols | every hour |
-| Bambu Lab printer | the printer, over local MQTT | printer IP, serial, access code | every 4 min while printing, 10 min idle |
-| MakerWorld stats | Bambu's MakerWorld API | MakerWorld user ID | every hour (idle only) |
+| Bambu Lab printer (if enabled in the build) | the printer, over local MQTT | printer IP, serial, access code | every 4 min while printing, 10 min idle |
+| MakerWorld stats (if the printer panel is enabled) | Bambu's MakerWorld API | MakerWorld user ID | every hour (idle only) |
 | Package tracking (up to 3 lines) | [PKGE](https://business.pkge.net) | PKGE API key | every 2 hours |
 | Live flight status (optional) | [AeroDataBox](https://rapid.aerodatabox.com) via RapidAPI | RapidAPI key | on the day of a flight: every 30 min, every 10 min around departure and landing |
 
@@ -64,6 +64,7 @@ Clone boards and display hats vary, so check the pinout if yours differs. Most c
 | ESP32-C6 SuperMini | `4` | `20` | `21` | `22` | `7` | `5` | `1` | not used | `GPIO2` |
 | ESP32-C6 (FireBeetle 2) | `1` | `8` | `14` | `7` | `23` | `22` | `4` | `0` | `GPIO2` |
 | ESP32 | `15` | `27` | `26` | `25` | `13` | `14` | `4` | `35` | `GPIO33` |
+| ESP32-L (Good Display C02) | `27` | `14` | `12` | `13` | `18` | `23` | not used | not used | `GPIO33` (setup) |
 
 The firmware picks the matching preset for your board automatically. You can choose another preset, or enter a custom pin map, on the setup page. Presets are defined in [configure.h](configure.h).
 
@@ -85,6 +86,7 @@ To change the settings later, hold the button for 4 seconds to reopen setup mode
 | **WiFi network / password** | Your Wi-Fi. Leave the password empty to keep the saved one. |
 | **Timezone** | A POSIX TZ string used by the clock and the calendar, e.g. `EST5EDT,M3.2.0/2,M11.1.0/2` (US Eastern), `CET-1CEST,M3.5.0,M10.5.0/3` (Central Europe), `GMT0BST,M3.5.0/1,M10.5.0` (UK). [List of TZ strings](https://github.com/nayarsystems/posix_tz_db/blob/master/zones.csv). |
 | **Weather Location** | A city, optionally with a 2-letter country code (`London, GB`), or `latitude,longitude` (`51.51,-0.13`). A city is looked up once with Open-Meteo's geocoding. |
+| **Geoapify API Key** | Optional. With coordinates in **Weather Location**, a [Geoapify key](https://myprojects.geoapify.com/) lets the dashboard show a nearby place name. The board sends the coordinates (rounded to four decimal places) to Geoapify and caches successful names in flash. The forecast still uses Open-Meteo and the title falls back to the configured coordinates if lookup fails. Leave empty to keep the key or enter `-` to remove it. |
 | **Stock Symbols** | Up to 5 Yahoo Finance symbols, comma separated: `AAPL,NVDA,^IXIC`. Indexes start with `^`. |
 | **Calendar iCal URLs** | Up to 3 `.ics` links, merged into one calendar. See [Getting your Google Calendar link](#getting-your-google-calendar-link). |
 | **Printer Name** | Title shown on the printer widget. |
@@ -199,16 +201,46 @@ The 800×480 screen is split like this:
 | Left column (x 10–440) | Right column (x 440–800) |
 | --- | --- |
 | Clock (top) | Top bar: battery, problems, version |
-| Stocks | Month calendar |
-| Weather | Upcoming events |
-| Printer / MakerWorld | Package tracking (bottom) |
+| Stock Prices | Month calendar |
+| Weather: configured city or nearby place name from coordinates | Events Today and dated upcoming events |
+| — | Package tracking (bottom) |
+
+In the default PlatformIO build (`esp32l_c02`), the left column contains only the RTC Clock, Stock Prices, and Weather. Stock Prices starts at Y=178 and Weather at Y=354, using the space freed by the Bambu Lab / MakerWorld panel (`ENABLE_PRINTER_PANEL=0`). Builds with the printer panel enabled keep the compact layout. The right column is the same in both layouts.
+
+### Immich photo slideshow (Good Display, PlatformIO)
+
+The `esp32l_c02` environment uses the **GDEY075T7** driver for the installed 800×480 UC8179 panel. It shows a photo for about two minutes once an hour, then restores the dashboard. The frame service renders the image; the device accepts only raw 800×480 1-bit frames. A failed download or a frame with the same SHA-256 as the last photo skips the photo refresh; the normal dashboard continues.
+
+Copy [`include/secrets.example.h`](include/secrets.example.h) to `include/secrets.h` and fill in the renderer's `X-Auth-Token` locally. The file is ignored by Git, but the token is embedded in the compiled firmware; don't share that binary. Disable auto-advance in the renderer if the device should control the cadence via `/next.bin`. If the response fails, retries use `/frame.bin` so they don't advance twice. The public URL uses NTP and certificate-verified HTTPS. The optional LAN fallback sends the token and frame over plain HTTP; use it only on a trusted LAN, or set `IMMICH_FRAME_LAN_URL` to `""` to disable it.
+
+```powershell
+pio run -e esp32l_c02
+pio run -e esp32l_c02 -t upload --upload-port COM3
+pio device monitor --port COM3 --baud 115200
+```
+
+Use the actual COM port. There is no `uploadfs` step for Immich. For a read-only server check, set `EINK_TOKEN` in the local shell and run `python tools\verify_frame.py`. Compare the preview with the physical panel and check the serial log for `HTTP 200 bytes=48000 sha=...`. An HTTP 200 with `bytes=<received>/48000 incomplete` means the body was not fully received; the firmware will not draw it. Test Wi-Fi recovery by turning off the access point for 60 seconds, then bringing it back without resetting the ESP32.
+
+### Offline photo slideshow (optional)
+
+To switch back, set `ENABLE_IMMICH_FRAME=0` and `ENABLE_OFFLINE_SLIDESHOW=1` in the PlatformIO build flags. In offline mode, the firmware alternates about one minute on the dashboard and two minutes per full-screen photo. Photos are read from local flash, in filename order, without Wi-Fi. On photo wakes the ESP32 stays awake for at least 9.3 seconds before hibernating the panel. If the panel still reports BUSY after the driver's refresh wait, the firmware also waits up to 10 more seconds for BUSY to clear. The dashboard resumes with its cached widget data. Widgets scheduled by wake count can refresh less often while the slideshow is active. If no valid photos are installed, the dashboard continues normally. Full-screen refreshes can flicker and use more power than the normal dashboard.
+
+Place 1–6 JPEG or PNG files in `photo slideshow`, then run these commands from the project root in Windows PowerShell. Substitute the board's detected COM port if it differs:
+
+```powershell
+.\Convert-Slideshow.ps1
+pio run -e esp32l_c02 -t upload --upload-port COM3
+pio run -e esp32l_c02 -t uploadfs --upload-port COM3
+```
+
+The converter fits each photo into 800×480 without stretching and dithers it to black and white. The slideshow uses the same full-screen refresh path as the dashboard. The serial log reports the loaded slide and its non-white byte count; all-white slides are skipped. Originals are not modified. To change photos later, rerun the converter and `uploadfs` only. `uploadfs` replaces the contents of the SPIFFS data partition, not the saved dashboard configuration. Set `ENABLE_OFFLINE_SLIDESHOW=0` in the PlatformIO build flags and re-upload the firmware to disable the slideshow.
 
 ### Refresh timing
 
 - The device sleeps between updates and wakes **about half a second after every minute starts**. The clock is redrawn first, before any network activity, so the new minute appears within about 2 seconds. A quiet minute keeps the board awake for about 2 seconds.
-- Wi-Fi is only turned on when a widget is due for new data (see the table at the top). The time is re-synced over NTP at least once an hour, because the internal clock drifts during deep sleep.
+- Wi-Fi turns on when a widget needs data, a photo is due, or the time needs syncing. The time is re-synced over NTP at least once an hour, because the internal clock drifts during deep sleep.
 - To save battery, wakes that only redraw the clock run the CPU at 80 MHz, and Wi-Fi reconnects straight to the access point used last time instead of scanning every channel.
-- If Wi-Fi can't connect, the device waits before trying again: 2, 4, 8, 16, then 30 minutes. A button tap always tries right away.
+- If Wi-Fi can't connect, the Immich build backs off from 2 seconds up to 60 seconds and retries on a scheduled wake. Other builds wait 2, 4, 8, 16, then 30 minutes. A button tap bypasses the backoff.
 - If the printer doesn't answer (usually because it's off), it's retried once at the next wake, then only at its normal polling interval.
 - Widgets are updated with partial refreshes. A full screen refresh, which removes ghosting, happens once a day, after setup, and after a button wake.
 - If a download fails, the widget keeps showing its previous content instead of going blank.
@@ -238,7 +270,7 @@ Each problem clears by itself the next time that source loads successfully. If t
 
 ### Printer and MakerWorld panel
 
-The bottom-left panel switches automatically:
+In builds with `ENABLE_PRINTER_PANEL=1`, the bottom-left panel switches automatically:
 
 - **While printing:** printer status: layer, progress, temperatures, fans, remaining time, AMS trays and humidity.
 - **For 5 minutes after a print ends:** printer status, so you can see the finished state.
@@ -257,6 +289,12 @@ The button is optional. Without it, the device wakes on its timer only.
 | Hold 4 seconds | Setup mode: starts the `Dashboard-Setup` network and the setup page |
 
 Releasing before 2 seconds counts as a short tap; releasing between 2 and 4 seconds reboots. The holds also work while the dashboard is awake and refreshing; a short tap then is ignored. On the ESP32-C6 SuperMini, the onboard LED shows the stage: green while holding, flashing cyan from 2 s (release to reboot), flashing white at 4 s (setup). Setup mode closes by itself after 5 minutes without activity (each time the setup page is opened, the 5 minutes start again) and the dashboard resumes normally. On a device that was never configured, setup mode stays open until you save.
+
+### ESP32-L (Good Display C02) setup button
+
+With the **ESP32-L (Good Display C02)** preset selected, use a normally open momentary button between **3.3 V** and **GPIO33**. Connect a **4.7 kΩ pull-down resistor** between GPIO33 and **GND** to keep the wake input low during deep sleep. Check the board pinout before connecting, disconnect power while wiring, and do not use 5 V or the board's RESET pin. The display wiring stays unchanged.
+
+Hold the button for at least 4 seconds to open `Dashboard-Setup`, then visit `http://192.168.4.1`. Opening setup does not erase saved settings. A shorter press can wake the board but does not trigger the two-second reboot action on this preset.
 
 ## Building the firmware
 
@@ -366,7 +404,7 @@ The clock shows the wrong hour: set the **Timezone** field. Without it the clock
 
 ### Privacy
 
-The device only talks to: your Wi-Fi network, NTP time servers, `open-meteo.com`, `query1.finance.yahoo.com`, your calendar provider, `api.bambulab.com` (MakerWorld stats), `api.pkge.net` (package tracking), `aerodatabox.p.rapidapi.com` (live flight status, only on flight days) and your printer on the local network. All settings stay on the device; nothing personal is stored in the source code.
+The device only talks to: your Wi-Fi network, NTP time servers, `open-meteo.com`, `query1.finance.yahoo.com`, your calendar provider, `api.bambulab.com` (MakerWorld stats), `api.pkge.net` (package tracking), `aerodatabox.p.rapidapi.com` (live flight status, only on flight days), `api.geoapify.com` (optional coordinate-to-place lookup) and your printer on the local network. All settings stay on the device; nothing personal is stored in the source code.
 
 ## Fonts
 

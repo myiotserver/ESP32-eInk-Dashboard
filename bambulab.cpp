@@ -6,7 +6,11 @@
 #include <PubSubClient.h>
 #include <math.h>
 
+#if PHOTO_SLIDESHOW_ENABLED
+RTC_DATA_ATTR PrinterStatus printer = {};
+#else
 PrinterStatus printer;
+#endif
 
 // int received=0;
 RTC_DATA_ATTR bool isPrinting=false;
@@ -31,8 +35,8 @@ bool bambuAuthRejected = false;
 
 void callback(char* topic, byte* payload, unsigned int length) {
 
-  StaticJsonDocument<4096> doc;
-  // doc clear();
+  JsonDocument doc;
+  // doc.clear();
 
   DeserializationError error = deserializeJson(doc, payload, length);
   if (error) {

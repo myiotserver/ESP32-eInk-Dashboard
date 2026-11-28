@@ -8,21 +8,31 @@
 
 // Arrays to store the data
 LayoutItem layout[MAXLAYOUTS];       // Adjust size as needed
+#if PHOTO_SLIDESHOW_ENABLED
+RTC_DATA_ATTR StockItem stocks[5] = {};
+RTC_DATA_ATTR int stockCount = 0;
+RTC_DATA_ATTR WeatherData weather = {};
+#else
 StockItem stocks[5];
+int stockCount = 0;
+WeatherData weather;
+#endif
 RTC_DATA_ATTR LiveFlight liveFlight;
 RTC_DATA_ATTR CalEvents cal;  // survives deep sleep: lets the flight countdown redraw without a download
 RTC_DATA_ATTR TrackingItem tracking[MAX_TRACKING];  // kept in deep sleep, so delivered parcels can expire between fetches
 RTC_DATA_ATTR int trackingCount = 0;
 
-WeatherData weather;
-
 MakerWorld makerworld;
 
 // Counts
 int layoutCount = 0;
-int stockCount = 0;
 // int calEventCount=0;
 Preferences prefs;
+
+static void drawWidgetHeading(const LayoutItem* item, int y, const char* title) {
+    drawSparseString(&epaperFont, item->PosX, y, title, GxEPD_BLACK);
+    display.drawFastHLine(item->PosX, y + 3, item->Width - 8, GxEPD_BLACK);
+}
 
 static void drawUnavailableMessage(LayoutItem* item) {
     if (!item) return;
@@ -38,6 +48,8 @@ static void drawUnavailableMessage(LayoutItem* item) {
 
 // Fixed dashboard layout (800x480). A widget is only added when its setting is filled in.
 void loadDefaultLayout() {
+    constexpr int stocksY = ENABLE_PRINTER_PANEL ? 161 : 178;
+    constexpr int weatherY = ENABLE_PRINTER_PANEL ? 282 : 354;
     struct DefaultItem { int id; const char* desc; int x, y, w, h, rowH, colW, refresh; const char* extra1; bool enabled; };
     const DefaultItem defaults[] = {
         // Clock Extra1 left empty: updateClock() then uses the Timezone from the setup page.
@@ -45,9 +57,11 @@ void loadDefaultLayout() {
         { 128, "Battery",   440,   0, 360,  28,  0,   0,  60, "", true },
         { 256, "Calendar",  440,  25, 360, 230, 28, 210,  60, "", true },
         {   2, "Cal Events",440, 255, 360, 145, 22,  10,  60, "", hasIcsFeeds() },
-        {   4, "Stocks",     10, 155, 430, 130, 22,  10,  60, "", stock_symbols[0] != '\0' },
-        {   8, "OpenMeteo",  10, 285, 430, 105,  0, 100, 360, "", weather_location[0] != '\0' },
+        {   4, "Stocks",     10, stocksY,  430, 114, 18,  10,  60, "", stock_symbols[0] != '\0' },
+        {   8, "OpenMeteo",  10, weatherY, 430, 108,  0, 100, 360, "", weather_location[0] != '\0' },
+#if ENABLE_PRINTER_PANEL
         {  64, "Bambu",      10, 390, 430,  90, 22,  70,   4, printer_name[0] ? printer_name : "Bambu", mqtt_ip[0] != '\0' },
+#endif
         {  16, "Tracking",  440, 400, 360,  80, 22,   0, 120, "", pkge_api_key[0] != '\0' },
     };
 
@@ -242,15 +256,26 @@ static void formatLiveFlight(char* buf, size_t n) {
 
 void gCalWidget( LayoutItem* item )
 {
-  int lastDay = -1;
+  if (!item) return;
   time_t now = time(nullptr);
+  struct tm today;
+  localtime_r(&now, &today);
+  const int todayKey = today.tm_year * 366 + today.tm_yday;
+  struct tm midnight = today;
+  midnight.tm_hour = midnight.tm_min = midnight.tm_sec = 0;
+  midnight.tm_isdst = -1;
+  const time_t dayStart = mktime(&midnight);
 
-  int y = item->PosY + 16;  // baseline of the first line, at the top of the widget
+  int lastDay = -1;
+  int y = item->PosY + 16;
+  const int lastBaseline = item->PosY + item->Height - 5;
   bool firstLine = true;
 
   // A flight later than the next 24 hours is pinned on top with a countdown.
   const CalEventItem& flight = cal.nextFlight;
-  if (flight.start > now + 86400) {
+  if (flight.start > now + 86400 && y + item->RowHeight <= lastBaseline) {
+    drawWidgetHeading(item, y, "Upcoming Flight");
+    y += item->RowHeight;
     char countdown[24], line[CFG_CAL_TITLE_MAX + 40];
     formatCountdown(flight.start - now, countdown, sizeof(countdown));
     snprintf(line, sizeof(line), "%s  %s", flight.title, countdown);
@@ -262,28 +287,26 @@ void gCalWidget( LayoutItem* item )
 
   for (size_t i = 0; i < cal.eventCount; i++)
   {
+    const CalEventItem& ev = cal.next24hEvents[i];
     struct tm t;
-    localtime_r(&cal.next24hEvents[i].start, &t);
+    localtime_r(&ev.start, &t);
+    int dayKey = t.tm_year * 366 + t.tm_yday;
+    if (dayKey < todayKey && ev.end > dayStart) dayKey = todayKey;
 
-    // If new day → print day header
-    if (t.tm_mday != lastDay)
-    {
-      if (!firstLine) y += 5;  // small gap between days
+    if (dayKey != lastDay) {
+      if (!firstLine) y += 5;
+      if (y + item->RowHeight > lastBaseline) break;
       firstLine = false;
-      lastDay = t.tm_mday;
+      lastDay = dayKey;
 
-      char dayBuf[32];
-      strftime(dayBuf, sizeof(dayBuf), "%A %d, %B", &t);
-
-      drawSparseString(&epaperFont, item->PosX, y, dayBuf, GxEPD_BLACK);
-
-      y += item->RowHeight+5;
+      char dayBuf[48] = "Events Today";
+      if (dayKey != todayKey)
+        strftime(dayBuf, sizeof(dayBuf), "Events: %A %d, %B", &t);
+      drawWidgetHeading(item, y, dayBuf);
+      y += item->RowHeight;
     }
 
-    // Stop before spilling into the widget below.
-    if (y > item->PosY + item->Height) break;
-
-    const CalEventItem& ev = cal.next24hEvents[i];
+    if (y > lastBaseline) break;
     bool live = liveFlight.valid && ev.start == liveFlight.calStart && isFlightTitle(ev.title);
     char timeRange[32];
     if (live && liveFlight.depScheduled && liveFlight.arrScheduled)
@@ -317,7 +340,7 @@ void gCalWidget( LayoutItem* item )
 
     // Live status (AeroDataBox) on a second line under the flight.
     if (x != item->PosX && liveFlight.valid && ev.start == liveFlight.calStart &&
-        y + item->RowHeight <= item->PosY + item->Height) {
+        y + item->RowHeight <= lastBaseline) {
       y += item->RowHeight;
       char live[96];
       formatLiveFlight(live, sizeof(live));
@@ -332,12 +355,13 @@ void gCalWidget( LayoutItem* item )
 void stockWidget( LayoutItem* item ) 
 {
   if (!item) return;
+  drawWidgetHeading(item, item->PosY + 14, "Stock Prices");
   if (stockCount <= 0) {
     drawUnavailableMessage(item);
     return;
   }
 
-  int y = item->PosY + item->RowHeight; // starting Y position
+  int y = item->PosY + 39;
 
     for (size_t i = 0; i < stockCount; i++) {
         StockItem& s = stocks[i];
@@ -430,13 +454,38 @@ void trackingWidget(LayoutItem* item) {
 
 void weatherWidget(LayoutItem* item) {
     if (!item) return;
+    const bool resolved = weather.locationName[0] != '\0';
+    constexpr char attribution[] = "Geoapify / OSM";
+    constexpr int attributionStep = 6;
+    constexpr int attributionWidth = (sizeof(attribution) - 1) * attributionStep;
+    const int headingWidth = item->Width - 8 - (resolved ? attributionWidth + 10 : 0);
+    char heading[sizeof("Weather: ") + sizeof(weather.locationName) + 3];
+    snprintf(heading, sizeof(heading), "Weather: %s", resolved ? weather.locationName : weather_location);
+    if (getSparseStringWidth(&epaperFont, heading) > headingWidth) {
+        char* end = heading + strlen(heading);
+        const int maxWidth = headingWidth - getSparseStringWidth(&epaperFont, "...");
+        do {
+            // Remove a complete UTF-8 character before measuring the remaining title.
+            do { --end; } while (end > heading && (*end & 0xC0) == 0x80);
+            *end = '\0';
+        } while (end > heading && getSparseStringWidth(&epaperFont, heading) > maxWidth);
+        strcpy(end, "...");
+    }
+    const int headingY = item->PosY + 14;
+    drawWidgetHeading(item, headingY, heading);
+    if (resolved) {
+        int x = item->PosX + item->Width - 8 - attributionWidth;
+        for (const char* c = attribution; *c; ++c, x += attributionStep) {
+            display.drawChar(x, headingY - 7, *c, GxEPD_BLACK, GxEPD_WHITE, 1);
+        }
+    }
     if (weather.count <= 0) {
         drawUnavailableMessage(item);
         return;
     }
 
     int x = item->PosX;
-    int y = item->PosY+63;
+    int y = item->PosY + item->Height - 25;
 
     char buf[32];
 
@@ -448,7 +497,7 @@ void weatherWidget(LayoutItem* item) {
 
         // Draw temperatures
         snprintf(buf, sizeof(buf), "%.0f/%.0f°C", wd.temp_min, wd.temp_max);
-        drawSparseStringCentered(&epaperFont, x + 40 + i*item->ColWidth, y+30, buf, GxEPD_BLACK);
+        drawSparseStringCentered(&epaperFont, x + 40 + i*item->ColWidth, y + 21, buf, GxEPD_BLACK);
 
         // // Draw sunrise/sunset
         // snprintf(buf, sizeof(buf), "%s/%s", wd.sunrise, wd.sunset);

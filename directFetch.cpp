@@ -4,6 +4,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <ctype.h>
 #include <time.h>
 
@@ -60,10 +61,88 @@ static bool httpGetJson(const char* url, JsonDocument& doc, const JsonDocument* 
 
 // ----------------------- Weather (Open-Meteo) -----------------------
 
-static bool resolveLocation(float& lat, float& lon) {
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+extern const uint8_t trustBundleStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t trustBundleEnd[] asm("_binary_x509_crt_bundle_end");
+
+static bool fetchPlaceName(float lat, float lon, char* name, size_t capacity) {
+  char encodedKey[CFG_GEOAPIFY_KEY_MAX * 3 + 1];
+  urlEncode(geoapify_key, encodedKey, sizeof(encodedKey));
+  char url[320];
+  snprintf(url, sizeof(url),
+           "https://api.geoapify.com/v1/geocode/reverse?lat=%.4f&lon=%.4f&format=json&limit=1&apiKey=%s",
+           lat, lon, encodedKey);
+
+  WiFiClientSecure client;
+  const size_t bundleSize = reinterpret_cast<uintptr_t>(trustBundleEnd) - reinterpret_cast<uintptr_t>(trustBundleStart);
+  client.setCACertBundle(trustBundleStart, bundleSize);
+  client.setHandshakeTimeout(5);
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+  http.useHTTP10(true);
+  if (!http.begin(client, url)) return false;
+  int status = http.GET();
+  if (status != 200) {
+    DBGF("[Weather] Place name lookup failed: %d", status);
+    return false;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, http.getStream())) return false;
+  JsonObjectConst place = doc["results"][0];
+  const char* fields[] = {"suburb", "district", "city", "county", "state"};
+  const char* added[3];
+  size_t count = 0;
+  size_t len = 0;
+  for (const char* field : fields) {
+    if (count == 3 || (count > 0 && strcmp(field, "state") == 0)) break;
+    const char* value = place[field] | "";
+    bool duplicate = false;
+    for (size_t i = 0; i < count; ++i) {
+      if (strcasecmp(added[i], value) == 0) duplicate = true;
+    }
+    const size_t size = strlen(value);
+    if (!size || duplicate || len + (count ? 2 : 0) + size >= capacity) continue;
+    if (count) {
+      name[len++] = ',';
+      name[len++] = ' ';
+    }
+    memcpy(name + len, value, size + 1);
+    len += size;
+    added[count++] = value;
+  }
+  return count > 0;
+}
+#endif
+
+static void resolvePlaceName(float lat, float lon) {
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+  if (!geoapify_key[0]) return;
+  char prefix[32];
+  snprintf(prefix, sizeof(prefix), "%.4f,%.4f|", lat, lon);
+  Preferences cache;
+  bool cacheOpen = cache.begin("weather", false);
+  if (cacheOpen) {
+    String saved = cache.getString("place", "");
+    if (saved.startsWith(prefix) && saved.length() > strlen(prefix)) {
+      snprintf(weather.locationName, sizeof(weather.locationName), "%s", saved.c_str() + strlen(prefix));
+      return;
+    }
+  }
+
+  if (fetchPlaceName(lat, lon, weather.locationName, sizeof(weather.locationName)) && cacheOpen) {
+    cache.putString("place", String(prefix) + weather.locationName);
+  }
+#endif
+}
+
+static bool resolveLocation(float& lat, float& lon, bool& coordinates) {
   if (weather_location[0] == '\0') return false;
 
-  if (sscanf(weather_location, "%f , %f", &lat, &lon) == 2) return true;
+  char extra;
+  coordinates = sscanf(weather_location, "%f , %f %c", &lat, &lon, &extra) == 2;
+  if (coordinates) return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
 
   if (strcmp(cachedLocation, weather_location) == 0) {
     lat = cachedLat;
@@ -115,10 +194,9 @@ static bool resolveLocation(float& lat, float& lon) {
 }
 
 bool fetchWeatherDirect(LayoutItem* item) {
-  weather.count = 0;
-
   float lat, lon;
-  if (!resolveLocation(lat, lon)) return false;
+  bool coordinates;
+  if (!resolveLocation(lat, lon, coordinates)) return false;
 
   int days = MAXWEATHERDAYS;
   if (item && item->ColWidth > 0) days = constrain(item->Width / item->ColWidth, 1, MAXWEATHERDAYS);
@@ -136,8 +214,10 @@ bool fetchWeatherDirect(LayoutItem* item) {
   JsonArray codes = doc["daily"]["weather_code"];
   JsonArray tmax = doc["daily"]["temperature_2m_max"];
   JsonArray tmin = doc["daily"]["temperature_2m_min"];
-  if (codes.isNull()) return false;
+  if (codes.size() == 0) return false;
 
+  weather.count = 0;
+  weather.locationName[0] = '\0';
   for (size_t i = 0; i < codes.size() && weather.count < days; i++) {
     WeatherDay& wd = weather.day[weather.count++];
     wd.sunrise[0] = '\0';
@@ -147,6 +227,7 @@ bool fetchWeatherDirect(LayoutItem* item) {
     wd.temp_min = tmin[i] | 0.0f;
     wd.icon = weatherCodeToMDI(wd.weather_code);
   }
+  if (coordinates && weather.count > 0) resolvePlaceName(lat, lon);
   DBGF("[Weather] %d days", weather.count);
   return weather.count > 0;
 }
@@ -154,7 +235,7 @@ bool fetchWeatherDirect(LayoutItem* item) {
 // ----------------------- Stocks (Yahoo Finance) -----------------------
 
 bool fetchStocksDirect(int* failed) {
-  stockCount = 0;
+  int count = 0;
   int failures = 0;
   if (stock_symbols[0] == '\0') return false;
 
@@ -172,7 +253,7 @@ bool fetchStocksDirect(int* failed) {
   snprintf(list, sizeof(list), "%s", stock_symbols);
 
   char* save = nullptr;
-  for (char* sym = strtok_r(list, ", ", &save); sym && stockCount < MAX_STOCKS; sym = strtok_r(nullptr, ", ", &save)) {
+  for (char* sym = strtok_r(list, ", ", &save); sym && count < MAX_STOCKS; sym = strtok_r(nullptr, ", ", &save)) {
     char encoded[48];
     urlEncode(sym, encoded, sizeof(encoded));
 
@@ -190,7 +271,7 @@ bool fetchStocksDirect(int* failed) {
       continue;
     }
 
-    StockItem& s = stocks[stockCount++];
+    StockItem& s = stocks[count++];
     // Drop the index prefix for display, e.g. "^IXIC" -> "IXIC".
     snprintf(s.name, sizeof(s.name), "%s", sym[0] == '^' ? sym + 1 : sym);
     s.price = m["regularMarketPrice"] | 0.0f;
@@ -202,7 +283,9 @@ bool fetchStocksDirect(int* failed) {
     DBGF("[Stocks] %s %.2f (prev %.2f)", s.name, s.price, s.prevClose);
   }
   if (failed) *failed = failures;
-  return stockCount > 0;
+  if (count == 0) return false;
+  stockCount = count;
+  return true;
 }
 
 // ----------------------- MakerWorld (Bambu API) -----------------------

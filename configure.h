@@ -1,5 +1,4 @@
 #pragma once
-#include "app.h"
 #include <Arduino.h>
 
 #ifndef DEBUG
@@ -67,6 +66,7 @@ enum class PinPreset : uint8_t {
   Esp32Default,
   Esp32C6Default,
   Esp32C6SuperMini,
+  Esp32GoodDisplay,
   Custom
 };
 
@@ -80,6 +80,10 @@ inline constexpr PinConfig makePinPreset(PinPreset preset) {
       return PinConfig{4, 20, 21, 22, 7, 5, 1, PIN_UNASSIGNED, 2};
     case PinPreset::Esp32Default:
       return PinConfig{15, 27, 26, 25, 13, 14, 4, 35, 33};
+    case PinPreset::Esp32GoodDisplay:
+      // Good Display ESP32-L(C02) kit wired through the yellow headers:
+      // CS=T7(27) DC=T6(14) RST=T5(12) BUSY=T4(13) SCK=18 MOSI=23.
+      return PinConfig{27, 14, 12, 13, 18, 23, PIN_UNASSIGNED, PIN_UNASSIGNED, 33};
     case PinPreset::Custom:
     default:
       return PinConfig{
@@ -93,7 +97,9 @@ inline constexpr PinConfig makePinPreset(PinPreset preset) {
 // Example override before the display is first touched:
 //   applyPinPreset(PinPreset::Esp32Default);
 //   setCustomPinConfig({15, 27, 26, 25, 13, 14, 4, 35, PIN_UNASSIGNED});
-#if defined(DEFAULT_PIN_PRESET_ESP32_WAVESHARE)
+#if defined(DEFAULT_PIN_PRESET_ESP32_GOODDISPLAY)
+inline constexpr PinPreset DEFAULT_PIN_PRESET = PinPreset::Esp32GoodDisplay;
+#elif defined(DEFAULT_PIN_PRESET_ESP32_WAVESHARE)
 inline constexpr PinPreset DEFAULT_PIN_PRESET = PinPreset::Esp32Waveshare;
 #elif defined(DEFAULT_PIN_PRESET_ESP32)
 inline constexpr PinPreset DEFAULT_PIN_PRESET = PinPreset::Esp32Default;
@@ -147,6 +153,24 @@ inline gpio_num_t getDemoWakeGpio() {
 
 #define BUTTON_REBOOT_HOLD_MS 2000    // hold 2 seconds (then release) to reboot the dashboard
 #define BUTTON_SETUP_HOLD_MS  4000    // hold 4 seconds to open setup mode
+
+#ifndef ENABLE_PRINTER_PANEL
+#define ENABLE_PRINTER_PANEL 1
+#endif
+
+#ifndef ENABLE_OFFLINE_SLIDESHOW
+#define ENABLE_OFFLINE_SLIDESHOW 0
+#endif
+#define OFFLINE_SLIDESHOW_ENABLED (ENABLE_OFFLINE_SLIDESHOW && !USE_COLORDISPLAY)
+
+#ifndef ENABLE_IMMICH_FRAME
+#define ENABLE_IMMICH_FRAME 0
+#endif
+#define IMMICH_FRAME_ENABLED (ENABLE_IMMICH_FRAME && !USE_COLORDISPLAY)
+#define PHOTO_SLIDESHOW_ENABLED (OFFLINE_SLIDESHOW_ENABLED || IMMICH_FRAME_ENABLED)
+#if IMMICH_FRAME_ENABLED && OFFLINE_SLIDESHOW_ENABLED
+#error "Select either Immich or the offline slideshow, not both."
+#endif
 
 inline constexpr uint32_t MDI_FAN_COOLING  = 0x000F1797;
 inline constexpr uint32_t MDI_FAN_EXHAUST  = 0x000F0D43;

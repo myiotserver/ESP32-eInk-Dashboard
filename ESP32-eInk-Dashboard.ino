@@ -9,6 +9,7 @@
 #include "bambulab.h"
 #include "monthView.h"
 #include "directFetch.h"
+#include "immichFrame.h"
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <esp_sntp.h>
@@ -18,6 +19,10 @@
 #include <cstdarg>
 #include <new>
 #include <esp32-hal-rgb-led.h>
+#if OFFLINE_SLIDESHOW_ENABLED
+#include <memory>
+#include <SPIFFS.h>
+#endif
 
 static void copyToCfg(char* dest, size_t cap, const String& s) {
   if (!dest || cap == 0) return;
@@ -30,7 +35,7 @@ static void copyToCfg(char* dest, size_t cap, const String& s) {
 #include "dash_zigbee.h"
 #endif
 
-#define AP_SSID "Dashboard-Setup"
+#define AP_SSID "Dashboard-Setup ESP32 E-Ink"
 #define AP_TIMEOUT_MS (5UL * 60UL * 1000UL)   // leave setup mode after 5 min without activity
 static unsigned long apLastActivity = 0;     // millis() of AP start / last setup page request
 
@@ -46,6 +51,7 @@ char mqtt_ip[CFG_MQTT_IP_MAX];
 uint16_t mqtt_port;
 char device_timezone[CFG_TIMEZONE_MAX];
 char weather_location[CFG_WEATHER_LOC_MAX];
+char geoapify_key[CFG_GEOAPIFY_KEY_MAX];
 char stock_symbols[CFG_STOCKS_MAX];
 char ics_urls[ICS_MAX_FEEDS][CFG_ICS_URL_MAX];
 char makerworld_uid[CFG_MW_UID_MAX];
@@ -120,7 +126,13 @@ static void setProblem(uint16_t flag, bool active) {
 #define WAKE_AFTER_MINUTE_MS  500         // wake this long after each minute starts
 #define BAMBU_IDLE_REFRESH_MIN 10         // printer poll while idle: a divisor of 60, so it shares
                                           // the Wi-Fi session of the hourly fetches
-#define WIFI_BACKOFF_MAX_S    (30 * 60)   // longest wait between attempts while Wi-Fi keeps failing
+static constexpr time_t WIFI_BACKOFF_MAX_S = IMMICH_FRAME_ENABLED ? 60 : 30 * 60;
+static void recordWiFiFailure() {
+  if (wifiFailures < 255) ++wifiFailures;
+  const unsigned exponent = wifiFailures < 6 ? wifiFailures : 6;
+  const time_t delaySeconds = (IMMICH_FRAME_ENABLED ? 1 : 60) << exponent;
+  wifiRetryAfter = time(nullptr) + (delaySeconds < WIFI_BACKOFF_MAX_S ? delaySeconds : WIFI_BACKOFF_MAX_S);
+}
 #define FLIGHT_LIVE_BEFORE_S  (6 * 3600)  // live flight status starts 6 h before departure
 #define FLIGHT_LIVE_REFRESH_S (30 * 60)   // and is refreshed every 30 minutes until landing,
 #define FLIGHT_LIVE_FAST_S    (10 * 60)   // every 10 minutes within an hour of departure or landing
@@ -147,6 +159,7 @@ const char* pinPresetValue(PinPreset preset) {
     case PinPreset::Esp32Default: return "esp32";
     case PinPreset::Esp32C6Default: return "esp32_c6";
     case PinPreset::Esp32C6SuperMini: return "esp32_c6_supermini";
+    case PinPreset::Esp32GoodDisplay: return "esp32_gooddisplay";
     case PinPreset::Custom:
     default: return "custom";
   }
@@ -158,6 +171,7 @@ const char* pinPresetLabel(PinPreset preset) {
     case PinPreset::Esp32Default: return "ESP32";
     case PinPreset::Esp32C6Default: return "ESP32 C6";
     case PinPreset::Esp32C6SuperMini: return "ESP32-C6 SuperMini";
+    case PinPreset::Esp32GoodDisplay: return "ESP32-L (Good Display C02)";
     case PinPreset::Custom:
     default: return "Custom";
   }
@@ -182,6 +196,7 @@ PinPreset parsePinPreset(const String& value) {
   if (value == "esp32") return PinPreset::Esp32Default;
   if (value == "esp32_c6") return PinPreset::Esp32C6Default;
   if (value == "esp32_c6_supermini" || value == "esp32_c6_mini") return PinPreset::Esp32C6SuperMini;
+  if (value == "esp32_gooddisplay") return PinPreset::Esp32GoodDisplay;
   if (value == "custom") return PinPreset::Custom;
   return DEFAULT_PIN_PRESET;
 }
@@ -379,6 +394,7 @@ String buildPage()
     PinPreset::Esp32Default,
     PinPreset::Esp32C6Default,
     PinPreset::Esp32C6SuperMini,
+    PinPreset::Esp32GoodDisplay,
     PinPreset::Custom
   };
   for (PinPreset preset : presets) {
@@ -392,13 +408,14 @@ String buildPage()
   }
 
   String pinPresetJs;
-  pinPresetJs.reserve(1400);
+  pinPresetJs.reserve(1700);
   appendFormat(pinPresetJs, R"rawliteral(
 const presetPins = {
   "esp32_waveshare": { epdCs:%d, epdDc:%d, epdRst:%d, epdBusy:%d, epdSck:%d, epdMosi:%d, displayPower:%d, battery:%d, demoButton:%d },
   "esp32": { epdCs:%d, epdDc:%d, epdRst:%d, epdBusy:%d, epdSck:%d, epdMosi:%d, displayPower:%d, battery:%d, demoButton:%d },
   "esp32_c6": { epdCs:%d, epdDc:%d, epdRst:%d, epdBusy:%d, epdSck:%d, epdMosi:%d, displayPower:%d, battery:%d, demoButton:%d },
-  "esp32_c6_supermini": { epdCs:%d, epdDc:%d, epdRst:%d, epdBusy:%d, epdSck:%d, epdMosi:%d, displayPower:%d, battery:%d, demoButton:%d }
+  "esp32_c6_supermini": { epdCs:%d, epdDc:%d, epdRst:%d, epdBusy:%d, epdSck:%d, epdMosi:%d, displayPower:%d, battery:%d, demoButton:%d },
+  "esp32_gooddisplay": { epdCs:%d, epdDc:%d, epdRst:%d, epdBusy:%d, epdSck:%d, epdMosi:%d, displayPower:%d, battery:%d, demoButton:%d }
 };
 let previousPinPreset = "%s";
   )rawliteral",
@@ -438,6 +455,15 @@ let previousPinPreset = "%s";
     makePinPreset(PinPreset::Esp32C6SuperMini).displayPower,
     makePinPreset(PinPreset::Esp32C6SuperMini).battery,
     makePinPreset(PinPreset::Esp32C6SuperMini).demoButton,
+    makePinPreset(PinPreset::Esp32GoodDisplay).epdCs,
+    makePinPreset(PinPreset::Esp32GoodDisplay).epdDc,
+    makePinPreset(PinPreset::Esp32GoodDisplay).epdRst,
+    makePinPreset(PinPreset::Esp32GoodDisplay).epdBusy,
+    makePinPreset(PinPreset::Esp32GoodDisplay).epdSck,
+    makePinPreset(PinPreset::Esp32GoodDisplay).epdMosi,
+    makePinPreset(PinPreset::Esp32GoodDisplay).displayPower,
+    makePinPreset(PinPreset::Esp32GoodDisplay).battery,
+    makePinPreset(PinPreset::Esp32GoodDisplay).demoButton,
     pinPresetValue(activePinPreset)
   );
 
@@ -590,13 +616,13 @@ button:hover{
 html += pinPresetJs;
 
 html += R"rawliteral(
-function setPinField(name, value){
+const setPinField = (name, value) => {
   const field = document.getElementsByName(name)[0];
   if(!field) return;
   field.value = value >= 0 ? value : "";
-}
+};
 
-function applyPresetValues(presetKey){
+const applyPresetValues = (presetKey) => {
   const pins = presetPins[presetKey];
   if(!pins) return;
   setPinField("pin_epd_cs", pins.epdCs);
@@ -608,9 +634,9 @@ function applyPresetValues(presetKey){
   setPinField("pin_display_power", pins.displayPower);
   setPinField("pin_battery", pins.battery);
   setPinField("pin_demo_button", pins.demoButton);
-}
+};
 
-function toggleCustomPins(){
+const toggleCustomPins = () => {
   const preset = document.getElementById("pin_preset").value;
   const customPins = document.getElementById("customPinFields");
   customPins.style.display = preset === "custom" ? "block" : "none";
@@ -618,9 +644,9 @@ function toggleCustomPins(){
     applyPresetValues(previousPinPreset);
   }
   previousPinPreset = preset;
-}
+};
 
-function validateForm(){
+const validateForm = () => {
   const ssid = document.getElementById("wifi_ssid").value;
   if(ssid.length === 0){
     alert("WiFi SSID cannot be empty");
@@ -637,7 +663,7 @@ function validateForm(){
     }
   }
   return true;
-}
+};
 </script>
 </head>
 
@@ -679,6 +705,14 @@ html += htmlAttr(weather_location);
 
 html += R"rawliteral(" placeholder="London, GB   or   51.51,-0.13">
     <div class="note">City name (optionally followed by a 2-letter country code) or latitude,longitude. Forecast from Open-Meteo.</div>
+
+    <label>Geoapify API Key (optional)</label>
+    <input type="password" name="geoapify_key" autocomplete="off" placeholder=")rawliteral";
+
+html += geoapify_key[0] ? "Saved - leave empty to keep, - to remove" : "Key for coordinate-to-place lookup";
+
+html += R"rawliteral(">
+    <div class="note">If enabled, weather coordinates are sent to <a href="https://www.geoapify.com/">Geoapify</a> to look up the place name using <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> data.</div>
 
     <label>Stock Symbols</label>
     <input name="stock_symbols" value=")rawliteral";
@@ -1017,7 +1051,7 @@ void updateClock(LayoutItem* infoClock) {
 
   int centerX = infoClock->PosX + infoClock->Width / 2;
 
-  drawSparseStringCentered(&HighSpeed_130, centerX, infoClock->PosY + 110, timeStr, GxEPD_BLACK);
+  drawSparseStringCentered(&HighSpeed_130, centerX, infoClock->PosY + 118, timeStr, GxEPD_BLACK);
 }
 
 
@@ -1153,7 +1187,7 @@ static long currentMinute() {
 }
 
 // Powers and initializes the panel once per boot.
-static void initDisplay(bool initialRefresh) {
+void initDisplay(bool initialRefresh) {
   if (displayReady) return;
   if (hasDisplayPowerPin()) {
     // Not all hats need it; IO4 powers some e-paper boards.
@@ -1212,6 +1246,10 @@ void handleSave() {
     copyToCfg(wifi_pass, sizeof(wifi_pass), server.arg("wifi_pass"));
   copyToCfg(device_timezone, sizeof(device_timezone), server.arg("device_timezone"));
   copyToCfg(weather_location, sizeof(weather_location), server.arg("weather_location"));
+  String geoapifyKey = server.arg("geoapify_key");
+  geoapifyKey.trim();
+  if (geoapifyKey == "-") geoapify_key[0] = '\0';
+  else if (geoapifyKey.length() > 0) copyToCfg(geoapify_key, sizeof(geoapify_key), geoapifyKey);
   copyToCfg(stock_symbols, sizeof(stock_symbols), server.arg("stock_symbols"));
   for (int i = 0; i < ICS_MAX_FEEDS; i++)
     copyToCfg(ics_urls[i], sizeof(ics_urls[i]), server.arg(ICS_PREF_KEYS[i]));
@@ -1271,6 +1309,7 @@ void handleSave() {
   preferences.putString("wifi_pass", wifi_pass);
   preferences.putString("device_timezone", device_timezone);
   preferences.putString("weather_loc", weather_location);
+  preferences.putString("geoapify_key", geoapify_key);
   preferences.putString("stock_symbols", stock_symbols);
   for (int i = 0; i < ICS_MAX_FEEDS; i++)
     preferences.putString(ICS_PREF_KEYS[i], ics_urls[i]);
@@ -1362,13 +1401,13 @@ p{
 
 <script>
 let seconds = 3;
-function updateCountdown(){
+const updateCountdown = () => {
   document.getElementById("count").innerText = seconds;
   if(seconds > 0){
     seconds--;
     setTimeout(updateCountdown, 1000);
   }
-}
+};
 window.onload = updateCountdown;
 </script>
 </head>
@@ -1459,12 +1498,16 @@ constexpr int BUTTON_ACTION_NONE = 0;
 constexpr int BUTTON_ACTION_AP = 2;
 constexpr int BUTTON_ACTION_REBOOT = 3;
 
+static bool usesSetupOnlyButton() {
+  return activePinPreset == PinPreset::Esp32GoodDisplay;
+}
+
 int readWakeButtonAction() {
   if (!hasDemoButtonPin()) {
     return BUTTON_ACTION_NONE;
   }
 
-  pinMode(activePins.demoButton, INPUT_PULLUP);
+  pinMode(activePins.demoButton, usesSetupOnlyButton() ? INPUT_PULLDOWN : INPUT_PULLUP);
   DBGF("[Button] GPIO%d is %s at %lu ms", activePins.demoButton,
        digitalRead(activePins.demoButton) == HIGH ? "HIGH (pressed)" : "LOW", millis());
   if (digitalRead(activePins.demoButton) != HIGH) {
@@ -1487,7 +1530,7 @@ int readWakeButtonAction() {
 
   forceSuperMiniLedsOff();
 
-  if (millis() - pressStart >= BUTTON_REBOOT_HOLD_MS) {
+  if (!usesSetupOnlyButton() && millis() - pressStart >= BUTTON_REBOOT_HOLD_MS) {
     Serial.println("Button held -> reboot");
     flashSuperMiniStatusLed(0, 0, 48, 2, 100, 70);
     return BUTTON_ACTION_REBOOT;
@@ -1527,7 +1570,7 @@ static void buttonWatchTask(void*) {
     } else if (pressed && ++lowPolls >= 3) {  // released for 60 ms (debounce)
       pressed = false;
       forceSuperMiniLedsOff();
-      if (now - pressStart >= BUTTON_REBOOT_HOLD_MS) {
+      if (!usesSetupOnlyButton() && now - pressStart >= BUTTON_REBOOT_HOLD_MS) {
         Serial.println("Button held -> reboot");
         flashSuperMiniStatusLed(0, 0, 48, 2, 100, 70);
         ESP.restart();
@@ -1666,6 +1709,103 @@ bool startWiFiReliable(const char* ssid, const char* password)
 //   return false;
 // }
 
+static void sleepUntilNextScreen(bool photoDisplayed) {
+  if (photoDisplayed) {
+    constexpr unsigned long minPhotoAwakeMs = 9326;
+    const unsigned long awakeMs = millis();
+    if (awakeMs < minPhotoAwakeMs) delay(minPhotoAwakeMs - awakeMs);
+  }
+
+  constexpr uint64_t minuteUs = 60ULL * 1000000ULL;
+  uint64_t sleep_us = photoDisplayed ? 2 * minuteUs : minuteUs;
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec > 1700000000) {
+    uint64_t intoMinuteUs = (uint64_t)(tv.tv_sec % 60) * 1000000ULL + tv.tv_usec;
+    sleep_us = sleep_us - intoMinuteUs + WAKE_AFTER_MINUTE_MS * 1000ULL;
+  }
+  DBGF("Awake %lu ms, sleeping %llu ms", millis(), sleep_us / 1000ULL);
+
+  // Hibernate clears the controller buffer needed by partial refreshes.
+  if (photoDisplayed || bootCount % (60 * 24) == 0) {
+    display.hibernate();
+  } else {
+    display.powerOff();
+  }
+
+  if (hasDisplayPowerPin()) gpio_hold_en((gpio_num_t)activePins.displayPower);
+
+  if (hasDemoButtonPin()) {
+    // Let an in-progress button hold finish before enabling the wake trigger.
+    if (digitalRead(activePins.demoButton) == HIGH) {
+      while (digitalRead(activePins.demoButton) == HIGH) delay(10);
+      delay(500);
+    }
+    esp_sleep_enable_ext1_wakeup(1ULL << getDemoWakeGpio(), ESP_EXT1_WAKEUP_ANY_HIGH);
+  }
+
+  esp_sleep_enable_timer_wakeup(sleep_us);
+  esp_deep_sleep_start();
+}
+
+#if PHOTO_SLIDESHOW_ENABLED
+RTC_DATA_ATTR static bool photoOnScreen = false;
+#endif
+#if OFFLINE_SLIDESHOW_ENABLED
+RTC_DATA_ATTR static uint8_t nextPhoto = 0;
+
+static bool showOfflineSlide() {
+  constexpr unsigned maxSlides = 6;
+  constexpr size_t imageBytes = DashboardPanel::WIDTH / 8 * DashboardPanel::HEIGHT;
+  if (!SPIFFS.begin(false, "/spiffs", 1, "spiffs")) return false;
+
+  std::unique_ptr<uint8_t[]> bitmap(new (std::nothrow) uint8_t[imageBytes]);
+  bool loaded = false;
+  if (bitmap) {
+    for (unsigned i = 0; i < maxSlides; ++i) {
+      unsigned slot = (nextPhoto + i) % maxSlides;
+      char path[16];
+      snprintf(path, sizeof(path), "/slide%02u.bin", slot + 1);
+      if (!SPIFFS.exists(path)) continue;
+      File file = SPIFFS.open(path, FILE_READ);
+      if (!file || file.size() != imageBytes || file.read(bitmap.get(), imageBytes) != imageBytes) continue;
+      size_t nonWhiteBytes = 0;
+      for (size_t j = 0; j < imageBytes; ++j) {
+        if (bitmap[j] != 0xFF) ++nonWhiteBytes;
+      }
+      Serial.printf("Photo %s: %u bytes, %u non-white bytes\n", path,
+                    static_cast<unsigned>(imageBytes), static_cast<unsigned>(nonWhiteBytes));
+      if (nonWhiteBytes == 0) continue;
+      nextPhoto = (slot + 1) % maxSlides;
+      loaded = true;
+      break;
+    }
+  }
+  SPIFFS.end();
+  if (!loaded) return false;
+
+  initDisplay(true);
+  display.setFullWindow();
+  display.firstPage();
+  do {
+    // The stored bitmap uses 1 for white and 0 for black.
+    display.drawBitmap(0, 0, bitmap.get(), DashboardPanel::WIDTH, DashboardPanel::HEIGHT,
+                       GxEPD_WHITE, GxEPD_BLACK);
+  } while (display.nextPage());
+
+  // The mono driver can return after a 10 s BUSY timeout. Give it one more window before hibernating.
+  if (isPinAssigned(activePins.epdBusy)) {
+    constexpr unsigned long extraBusyWaitMs = 10000;
+    const unsigned long start = millis();
+    while (digitalRead(activePins.epdBusy) == LOW && millis() - start < extraBusyWaitMs) {
+      delay(10);
+    }
+    if (digitalRead(activePins.epdBusy) == LOW) Serial.println("Photo refresh: BUSY still active after extended wait");
+  }
+  return true;
+}
+#endif
+
 // =======================
 // Setup
 // =======================
@@ -1723,6 +1863,8 @@ void setup() {
   memset(stock_symbols, 0, sizeof(stock_symbols));
   memset(ics_urls, 0, sizeof(ics_urls));
   preferences.getString("weather_loc", weather_location, sizeof(weather_location));
+  geoapify_key[0] = '\0';
+  preferences.getString("geoapify_key", geoapify_key, sizeof(geoapify_key));
   preferences.getString("stock_symbols", stock_symbols, sizeof(stock_symbols));
   for (int i = 0; i < ICS_MAX_FEEDS; i++)
     preferences.getString(ICS_PREF_KEYS[i], ics_urls[i], sizeof(ics_urls[i]));
@@ -1802,6 +1944,53 @@ void setup() {
     forceSuperMiniLedsOff();
   }
 
+  bool restoringDashboard = false;
+#if PHOTO_SLIDESHOW_ENABLED
+  restoringDashboard = photoOnScreen;
+#if IMMICH_FRAME_ENABLED
+  const time_t photoWakeTime = time(nullptr);
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER && immichFrameDue() &&
+      (!wifiFailures || photoWakeTime >= wifiRetryAfter)) {
+    setCpuFrequencyMhz(cpuFullMhz);
+    bool photoShown = false;
+    if (startWiFiReliable(wifi_ssid, wifi_pass)) {
+      wifiFailures = 0;
+      setProblem(PROBLEM_WIFI, false);
+      initTime();
+      const bool recentSync = lastNtpSync > 1700000000 && photoWakeTime >= lastNtpSync &&
+                              photoWakeTime - lastNtpSync < NTP_RESYNC_S;
+      if (recentSync || waitForNtpSync(5000)) {
+        if (!recentSync) lastNtpSync = time(nullptr);
+        setProblem(PROBLEM_TIME, false);
+        photoShown = immichShowNextFrame(photoOnScreen);
+      } else {
+        setProblem(PROBLEM_TIME, true);
+      }
+    } else {
+      setProblem(PROBLEM_WIFI, true);
+      recordWiFiFailure();
+    }
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    setCpuFrequencyMhz(80);
+    if (photoShown) {
+      photoOnScreen = true;
+      sleepUntilNextScreen(true);
+      return;
+    }
+  }
+#elif OFFLINE_SLIDESHOW_ENABLED
+  // Keep the even-numbered wakes available for the regular widget refresh schedule.
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER && (bootCount % 2 == 1) &&
+      !restoringDashboard && showOfflineSlide()) {
+    photoOnScreen = true;
+    ++bootCount;
+    sleepUntilNextScreen(true);
+    return;
+  }
+#endif
+#endif
+
   // Serial.printf("Is Printing %d Prev %d\n", isPrinting, previousIsPrinting);
   DBG(F("============= STARTING ============="));
 
@@ -1860,7 +2049,10 @@ void setup() {
   bool eventRedraw = infoEvent && (flightSoon || liveWindow) && !eventIf && (bootCount % 10 == 0);
   bool batteryIf = shouldFetchRefresh(infoBattery);
   bool calendarIf = shouldFetchRefresh(infoCalendar);
-  bool bambuIf = (infoBambu && infoBambu->Active && (((isPrinting || previousIsPrinting) && (bootCount % infoBambu->Refresh == 0)) || (bootCount % BAMBU_IDLE_REFRESH_MIN == 0))) || pendingBambuRetry;
+  bool bambuIf = infoBambu && infoBambu->Active &&
+    (pendingBambuRetry ||
+     ((isPrinting || previousIsPrinting) && bootCount % infoBambu->Refresh == 0) ||
+     bootCount % BAMBU_IDLE_REFRESH_MIN == 0);
   bool bambuRetry = pendingBambuRetry;
   // The 5-minute "print finished" window just ended: redraw so the MakerWorld view replaces the printer view.
   if (infoBambu && printViewOnScreen && !showPrintView()) bambuIf = true;
@@ -1873,9 +2065,8 @@ void setup() {
   // Internet time is re-synced at least once per NTP_RESYNC_S: the RTC drifts during deep sleep.
   bool ntpDue = lastNtpSync == 0 || time(nullptr) - lastNtpSync >= NTP_RESYNC_S;
 
-  // Draw the clock right away from the RTC, before any (slow) network work, so it changes
-  // within a couple of seconds of the minute. Full-refresh boots draw it with everything else.
-  if (!fullRefresh && infoClock) {
+  // Draw the clock early, except when the panel needs a full redraw after a photo.
+  if (!fullRefresh && !restoringDashboard && infoClock) {
     initDisplay(false);
     updatePartial(infoClock, updateClock);
     clockDrawnMinute = currentMinute();
@@ -1975,11 +2166,7 @@ void setup() {
     } else {
       DBG("WiFi FAILED → keeping the previous content");
       setProblem(PROBLEM_WIFI, true);
-      if (wifiFailures < 255) wifiFailures++;
-      // 2, 4, 8, 16, then 30 minutes between attempts.
-      time_t backoff = wifiFailures >= 5 ? WIFI_BACKOFF_MAX_S : (time_t)60 << wifiFailures;
-      if (backoff > WIFI_BACKOFF_MAX_S) backoff = WIFI_BACKOFF_MAX_S;
-      wifiRetryAfter = time(nullptr) + backoff;
+      recordWiFiFailure();
       if (!fullRefresh) openMeteoIf = stocksIf = eventIf = calendarIf = trackingIf = false;
       if (bambuIf) pendingBambuRetry = true;
     }
@@ -2020,7 +2207,8 @@ void setup() {
   bool printView = showPrintView();
   if (bambuIf || makerworldRedraw) printViewOnScreen = printView;
 
-  // Start SPI and initialize display after deciding refresh mode (no-op if the early clock did it).
+  // Restoring the screen requires a full panel refresh, but not an extra network fetch.
+  fullRefresh = fullRefresh || restoringDashboard;
   initDisplay(fullRefresh);
 
   DBGF("What refresh %d", fullRefresh);
@@ -2033,24 +2221,18 @@ void setup() {
     display.firstPage();
 
     do {
-      if (bambuIf || makerworldRedraw)
-      {
+      if (infoBambu && (bambuIf || makerworldRedraw || restoringDashboard)) {
         if (printView) bambuWidget(infoBambu);
         else           makerWorldWidget(infoBambu);
       }
 
       updateClock(infoClock);
-
-      if (openMeteoIf) weatherWidget(infoOpenMeteo);
-
-      if (infoBattery)
-        drawStatus(infoBattery);
-      DBG("HERE AFTER BATTERY");
-
-      if (eventIf || eventRedraw) gCalWidget(infoEvent);
-      if (stocksIf) stockWidget(infoStocks);
-      if (calendarIf) drawCalendar(infoCalendar);
-      if (trackingIf || trackingRedraw) trackingWidget(infoTracking);
+      if (infoOpenMeteo && (openMeteoIf || restoringDashboard)) weatherWidget(infoOpenMeteo);
+      if (infoBattery) drawStatus(infoBattery);
+      if (infoEvent && (eventIf || eventRedraw || restoringDashboard)) gCalWidget(infoEvent);
+      if (infoStocks && (stocksIf || restoringDashboard)) stockWidget(infoStocks);
+      if (infoCalendar && (calendarIf || restoringDashboard)) drawCalendar(infoCalendar);
+      if (infoTracking && (trackingIf || trackingRedraw || restoringDashboard)) trackingWidget(infoTracking);
     } while (display.nextPage());
 
     DBG(F("Finish full"));
@@ -2087,49 +2269,10 @@ void setup() {
   bootCount++;
   DBGF("Finished Boot %d\n", bootCount);
 
-  // Wake WAKE_AFTER_MINUTE_MS after the next minute boundary (sub-second precision).
-  uint64_t sleep_us = 60ULL * 1000000ULL;
-  struct timeval tv;
-  gettimeofday(&tv, nullptr);
-  if (tv.tv_sec > 1700000000) {  // RTC holds a real date
-    uint64_t intoMinuteUs = (uint64_t)(tv.tv_sec % 60) * 1000000ULL + tv.tv_usec;
-    sleep_us = 60ULL * 1000000ULL - intoMinuteUs + WAKE_AFTER_MINUTE_MS * 1000ULL;
-  } else {
-    DBG(F("Time not set, sleeping 60s"));
-  }
-  DBGF("Awake %lu ms, sleeping %llu ms", millis(), sleep_us / 1000ULL);
-
-  // hibernate() clears the controller's internal frame buffer used for partial refresh XOR.
-  // Only use it when the next boot will be a full refresh (controller RAM is reloaded anyway).
-  // For partial-refresh boots, powerOff() keeps the controller RAM intact.
-  // bootCount was already incremented, so it is the next boot's value.
-  bool nextBootIsFullRefresh = (bootCount % (60 * 24) == 0);
-  if (nextBootIsFullRefresh) {
-    display.hibernate();
-  } else {
-    display.powerOff();
-  }
-
-  if (hasDisplayPowerPin()) {
-    gpio_hold_en((gpio_num_t)activePins.displayPower);
-  }
-
-  if (hasDemoButtonPin()) {
-    // A hold in progress: let the button task finish it, instead of waking right back up and
-    // restarting the count.
-    if (digitalRead(activePins.demoButton) == HIGH) {
-      while (digitalRead(activePins.demoButton) == HIGH) delay(10);
-      delay(500);  // the button task may be restarting the board
-    }
-    esp_sleep_enable_ext1_wakeup(
-      (1ULL << getDemoWakeGpio()),
-      ESP_EXT1_WAKEUP_ANY_HIGH  // Wake when pin goes HIGH
-    );
-  }
-
-  esp_sleep_enable_timer_wakeup(sleep_us);
-
-  esp_deep_sleep_start();
+#if PHOTO_SLIDESHOW_ENABLED
+  photoOnScreen = false;
+#endif
+  sleepUntilNextScreen(false);
 }
 
 void loop() {
