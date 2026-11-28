@@ -300,6 +300,10 @@ The button is optional. Without it, the device wakes on its timer only.
 
 Releasing before 2 seconds counts as a short tap; releasing between 2 and 4 seconds reboots. The holds also work while the dashboard is awake and refreshing; a short tap then is ignored. On the ESP32-C6 SuperMini, the onboard LED shows the stage: green while holding, flashing cyan from 2 s (release to reboot), flashing white at 4 s (setup). Setup mode closes by itself after 5 minutes without activity (each time the setup page is opened, the 5 minutes start again) and the dashboard resumes normally. On a device that was never configured, setup mode stays open until you save.
 
+### Open setup from Serial
+
+Open Serial Monitor at **115200 baud**, select a line ending that sends newline, and send `setup`. The firmware opens the setup AP at the next safe point in its current wake cycle. Serial commands cannot wake the ESP32 from deep sleep; wake or reset the board first, then send the command. The Serial command listener is also active during network fetches and display refreshes.
+
 ### ESP32-L (Good Display C02) setup button
 
 With the **ESP32-L (Good Display C02)** preset selected, use a normally open momentary button between **3.3 V** and **GPIO33**. Connect a **4.7 kΩ pull-down resistor** between GPIO33 and **GND** to keep the wake input low during deep sleep. Check the board pinout before connecting, disconnect power while wiring, and do not use 5 V or the board's RESET pin. The display wiring stays unchanged.

@@ -5,6 +5,7 @@
 #include "immichFrame.h"
 #include "monthView.h"
 #include <ArduinoJson.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstring>
 #include <DNSServer.h>
@@ -67,6 +68,7 @@ static WiFiClient setupMqttNetworkClient;
 static PubSubClient setupMqttClient(setupMqttNetworkClient);
 static bool setupMqttCommandReceived = false;
 static constexpr size_t SETUP_MQTT_TOPIC_MAX = 129;
+static std::atomic<bool> serialSetupRequested{false};
 char device_timezone[CFG_TIMEZONE_MAX];
 char weather_location[CFG_WEATHER_LOC_MAX];
 char geoapify_key[CFG_GEOAPIFY_KEY_MAX];
@@ -1762,6 +1764,43 @@ static bool checkSetupMqttCommand() {
   return commandReady;
 }
 
+static void serialCommandTask(void*) {
+  char command[16];
+  size_t commandLength = 0;
+  bool discardCommand = false;
+  for (;;) {
+    while (Serial.available() > 0) {
+      const int input = Serial.read();
+      if (input < 0 || input == '\r') continue;
+      if (input == '\n') {
+        command[commandLength] = '\0';
+        if (!discardCommand && strcmp(command, "setup") == 0) {
+          serialSetupRequested.store(true);
+        } else if (!discardCommand && commandLength > 0) {
+          Serial.println("Unknown command. Send 'setup' to open setup mode.");
+        }
+        commandLength = 0;
+        discardCommand = false;
+      } else if (commandLength + 1 < sizeof(command)) {
+        if (!discardCommand) command[commandLength++] = static_cast<char>(input);
+      } else {
+        commandLength = 0;
+        discardCommand = true;
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+static bool openSetupFromSerialIfRequested() {
+  if (!serialSetupRequested.exchange(false)) return false;
+  Serial.println("[Serial] Setup requested; starting setup AP");
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  startAP();
+  return true;
+}
+
 
 constexpr int BUTTON_ACTION_NONE = 0;
 constexpr int BUTTON_ACTION_AP = 2;
@@ -2013,6 +2052,8 @@ static void sleepUntilNextScreen(bool photoDisplayed) {
     esp_sleep_enable_ext1_wakeup(1ULL << getDemoWakeGpio(), ESP_EXT1_WAKEUP_ANY_HIGH);
   }
 
+  if (openSetupFromSerialIfRequested()) return;
+
   esp_sleep_enable_timer_wakeup(sleep_us);
   esp_deep_sleep_start();
 }
@@ -2085,6 +2126,11 @@ void setup() {
   setCpuFrequencyMhz(80);
 
   Serial.begin(115200);
+  if (xTaskCreate(serialCommandTask, "serial_cmd", 3072, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("[Serial] Failed to start command listener");
+  } else {
+    Serial.println("[Serial] Send 'setup' followed by Enter to open setup mode");
+  }
   bool coldBoot = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED;
 #if DEBUG
   // After a reset / flash (not a timer wake) give the USB serial monitor time to attach.
@@ -2184,6 +2230,8 @@ void setup() {
 #endif
 
   preferences.end();
+
+  if (openSetupFromSerialIfRequested()) return;
 
   // Setup mode asked by a 4 s hold while the board was awake.
   if (setupRequest == SETUP_REQUEST_MAGIC) {
