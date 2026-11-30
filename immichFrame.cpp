@@ -21,7 +21,7 @@
 
 // Fall back to the public URL so the build still works without include/secrets.h.
 #ifndef IMMICH_FRAME_URL
-  #define IMMICH_FRAME_URL "https://e-ink.vaoi.cloud"
+  #define IMMICH_FRAME_URL "https://e-ink.vaoi.site"
 #endif
 #ifndef IMMICH_FRAME_LAN_URL
   #define IMMICH_FRAME_LAN_URL ""
